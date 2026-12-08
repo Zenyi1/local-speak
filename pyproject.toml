@@ -1,0 +1,32 @@
+[project]
+name = "local-speak"
+version = "0.1.0"
+description = "Local push-to-talk dictation for macOS (Apple Silicon), with tools to measure and personalize the speech model."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "soundfile>=0.12",
+    # macOS-only pieces: the speech model (MLX runs on Apple Silicon),
+    # microphone access, the global hotkey and pasting.
+    "parakeet-mlx>=0.8; sys_platform == 'darwin'",
+    "sounddevice>=0.4.6; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+# Whisper models, for comparison (pulls in PyTorch, a large download).
+whisper = ["mlx-whisper>=0.4; sys_platform == 'darwin'"]
+
+[project.scripts]
+local-speak = "local_speak.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

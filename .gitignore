@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+reports/
+# Recordings stay on your machine; they live outside the repo by default,
+# this is just a safety net in case you point --data-dir here.
+data/
+*.wav
