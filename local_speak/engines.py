@@ -15,6 +15,7 @@ import gc
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -173,44 +174,52 @@ class ManagedEngine:
     That keeps memory free while you're not dictating, at the cost of a short
     delay (a second or two) on the first use after a break. idle_seconds=0
     keeps the model loaded permanently.
+
+    MLX ties its work queues ("streams") to the thread that created them, so
+    a model loaded on one thread can't run on another. All model work (load,
+    transcribe, unload) therefore runs on one dedicated thread.
     """
 
     def __init__(self, engine: Engine, idle_seconds: float = 300) -> None:
         self.engine = engine
         self.idle_seconds = idle_seconds
-        self._lock = threading.Lock()
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="model")
         self._loaded = False
         self._last_used = time.monotonic()
         if idle_seconds > 0:
-            threading.Thread(target=self._unload_when_idle, daemon=True).start()
+            threading.Thread(target=self._watch_idle, daemon=True).start()
 
     def preload(self) -> None:
         """Start loading in the background (called as soon as you start talking)."""
-        threading.Thread(target=self._ensure_loaded, daemon=True).start()
-
-    def _ensure_loaded(self) -> None:
-        with self._lock:
-            self._last_used = time.monotonic()
-            if not self._loaded:
-                t0 = time.monotonic()
-                self.engine.load()
-                self._loaded = True
-                print(f"  model loaded in {time.monotonic() - t0:.1f}s", flush=True)
+        self._worker.submit(self._ensure_loaded)
 
     def transcribe(self, audio: np.ndarray) -> str:
-        self._ensure_loaded()
-        with self._lock:
-            try:
-                return self.engine.transcribe(audio)
-            finally:
-                self._last_used = time.monotonic()
+        return self._worker.submit(self._transcribe, audio).result()
 
-    def _unload_when_idle(self) -> None:
+    # Everything below runs on the model thread only.
+
+    def _ensure_loaded(self) -> None:
+        self._last_used = time.monotonic()
+        if not self._loaded:
+            t0 = time.monotonic()
+            self.engine.load()
+            self._loaded = True
+            print(f"  model loaded in {time.monotonic() - t0:.1f}s", flush=True)
+
+    def _transcribe(self, audio: np.ndarray) -> str:
+        self._ensure_loaded()
+        try:
+            return self.engine.transcribe(audio)
+        finally:
+            self._last_used = time.monotonic()
+
+    def _unload_if_idle(self) -> None:
+        if self._loaded and time.monotonic() - self._last_used > self.idle_seconds:
+            self.engine.unload()
+            self._loaded = False
+            print("  model unloaded (idle)", flush=True)
+
+    def _watch_idle(self) -> None:
         while True:
             time.sleep(15)
-            with self._lock:
-                idle = time.monotonic() - self._last_used
-                if self._loaded and idle > self.idle_seconds:
-                    self.engine.unload()
-                    self._loaded = False
-                    print("  model unloaded (idle)", flush=True)
+            self._worker.submit(self._unload_if_idle)
