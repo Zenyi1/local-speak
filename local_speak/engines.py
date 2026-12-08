@@ -1,0 +1,216 @@
+"""Speech-to-text models, loaded on demand and unloaded when idle.
+
+Engine names you can pass on the command line:
+  parakeet         NVIDIA Parakeet TDT 0.6B v3 (default; English + Spanish + 23 more)
+  whisper-turbo    Whisper large-v3-turbo      (needs the `whisper` extra)
+  whisper-large    Whisper large-v3            (needs the `whisper` extra)
+  whisper-small    Whisper small               (needs the `whisper` extra)
+  parakeet:<repo or folder>   any Parakeet model in MLX format
+  whisper:<repo or folder>    any Whisper model in MLX format (e.g. your fine-tune)
+"""
+
+from __future__ import annotations
+
+import gc
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+
+from . import SAMPLE_RATE
+
+PRESETS = {
+    "parakeet": ("parakeet", "mlx-community/parakeet-tdt-0.6b-v3"),
+    "whisper-turbo": ("whisper", "mlx-community/whisper-large-v3-turbo"),
+    "whisper-large": ("whisper", "mlx-community/whisper-large-v3-mlx"),
+    "whisper-small": ("whisper", "mlx-community/whisper-small-mlx"),
+}
+
+
+def _free_mlx_memory() -> None:
+    gc.collect()
+    try:
+        import mlx.core as mx
+
+        clear = getattr(mx, "clear_cache", None) or mx.metal.clear_cache
+        clear()
+    except Exception:
+        pass
+
+
+def mlx_peak_memory_bytes() -> int | None:
+    try:
+        import mlx.core as mx
+
+        get = getattr(mx, "get_peak_memory", None) or mx.metal.get_peak_memory
+        return int(get())
+    except Exception:
+        return None
+
+
+def mlx_reset_peak_memory() -> None:
+    try:
+        import mlx.core as mx
+
+        reset = getattr(mx, "reset_peak_memory", None) or mx.metal.reset_peak_memory
+        reset()
+    except Exception:
+        pass
+
+
+class Engine:
+    name: str
+
+    def load(self) -> None: ...
+    def unload(self) -> None: ...
+    def transcribe(self, audio: np.ndarray) -> str: ...
+
+
+class ParakeetEngine(Engine):
+    # Above this length, split the audio into overlapping chunks to bound memory.
+    CHUNK_SECONDS = 120.0
+
+    def __init__(self, repo: str) -> None:
+        self.name = f"parakeet:{repo}"
+        self.repo = repo
+        self.model = None
+
+    def load(self) -> None:
+        if self.model is None:
+            from parakeet_mlx import from_pretrained
+
+            self.model = from_pretrained(self.repo)
+
+    def unload(self) -> None:
+        self.model = None
+        _free_mlx_memory()
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        self.load()
+        if len(audio) / SAMPLE_RATE > self.CHUNK_SECONDS:
+            from .audio import save_wav
+
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "long.wav"
+                save_wav(path, audio)
+                result = self.model.transcribe(
+                    path, chunk_duration=self.CHUNK_SECONDS, overlap_duration=15.0
+                )
+            return result.text.strip()
+
+        import mlx.core as mx
+        from parakeet_mlx.audio import get_logmel
+
+        mel = get_logmel(mx.array(audio.astype(np.float32)), self.model.preprocessor_config)
+        return self.model.generate(mel)[0].text.strip()
+
+
+class WhisperEngine(Engine):
+    def __init__(self, repo: str, language: str | None = None, prompt: str | None = None) -> None:
+        self.name = f"whisper:{repo}"
+        self.repo = repo
+        self.language = language  # None = detect automatically (English or Spanish)
+        self.prompt = prompt      # names/jargon to bias towards
+
+    def _import(self):
+        try:
+            import mlx_whisper
+        except ImportError as e:
+            raise RuntimeError(
+                "Whisper models need the optional extra: run `uv sync --extra whisper`."
+            ) from e
+        return mlx_whisper
+
+    def load(self) -> None:
+        self._import()
+        import mlx.core as mx
+        from mlx_whisper.transcribe import ModelHolder
+
+        ModelHolder.get_model(self.repo, mx.float16)
+
+    def unload(self) -> None:
+        try:
+            from mlx_whisper.transcribe import ModelHolder
+
+            ModelHolder.model = None
+            ModelHolder.model_path = None
+        except ImportError:
+            pass
+        _free_mlx_memory()
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        mlx_whisper = self._import()
+        result = mlx_whisper.transcribe(
+            audio.astype(np.float32),
+            path_or_hf_repo=self.repo,
+            language=self.language,
+            initial_prompt=self.prompt,
+            condition_on_previous_text=False,  # fewer runaway repetitions
+            verbose=None,
+        )
+        return result["text"].strip()
+
+
+def make_engine(spec: str, language: str | None = None, prompt: str | None = None) -> Engine:
+    if spec in PRESETS:
+        kind, repo = PRESETS[spec]
+    elif ":" in spec:
+        kind, repo = spec.split(":", 1)
+    else:
+        raise ValueError(f"Unknown engine {spec!r}. Choose from {', '.join(PRESETS)}.")
+    if kind == "parakeet":
+        return ParakeetEngine(repo)
+    if kind == "whisper":
+        return WhisperEngine(repo, language=language, prompt=prompt)
+    raise ValueError(f"Unknown engine kind {kind!r} (use parakeet: or whisper:).")
+
+
+class ManagedEngine:
+    """Loads the model on first use and unloads it after `idle_seconds` unused.
+
+    That keeps memory free while you're not dictating, at the cost of a short
+    delay (a second or two) on the first use after a break. idle_seconds=0
+    keeps the model loaded permanently.
+    """
+
+    def __init__(self, engine: Engine, idle_seconds: float = 300) -> None:
+        self.engine = engine
+        self.idle_seconds = idle_seconds
+        self._lock = threading.Lock()
+        self._loaded = False
+        self._last_used = time.monotonic()
+        if idle_seconds > 0:
+            threading.Thread(target=self._unload_when_idle, daemon=True).start()
+
+    def preload(self) -> None:
+        """Start loading in the background (called as soon as you start talking)."""
+        threading.Thread(target=self._ensure_loaded, daemon=True).start()
+
+    def _ensure_loaded(self) -> None:
+        with self._lock:
+            self._last_used = time.monotonic()
+            if not self._loaded:
+                t0 = time.monotonic()
+                self.engine.load()
+                self._loaded = True
+                print(f"  model loaded in {time.monotonic() - t0:.1f}s", flush=True)
+
+    def transcribe(self, audio: np.ndarray) -> str:
+        self._ensure_loaded()
+        with self._lock:
+            try:
+                return self.engine.transcribe(audio)
+            finally:
+                self._last_used = time.monotonic()
+
+    def _unload_when_idle(self) -> None:
+        while True:
+            time.sleep(15)
+            with self._lock:
+                idle = time.monotonic() - self._last_used
+                if self._loaded and idle > self.idle_seconds:
+                    self.engine.unload()
+                    self._loaded = False
+                    print("  model unloaded (idle)", flush=True)
