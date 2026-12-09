@@ -23,28 +23,22 @@ OWN_EVENT_MARKER = 0x6C6F636C  # "locl"
 
 
 class Action(Enum):
-    START = "start"      # chord pressed: start recording
-    PARTIAL = "partial"  # one of the two keys let go: maybe a slip, maybe the end
-    RESUME = "resume"    # the key came back: it was a slip, keep recording
-    STOP = "stop"        # both keys released: transcribe and paste
-    CANCEL = "cancel"    # chord was part of another shortcut: throw the audio away
+    START = "start"    # chord pressed: start recording
+    STOP = "stop"      # chord released: transcribe and paste
+    CANCEL = "cancel"  # chord was part of another shortcut: throw the audio away
 
 
 class _State(Enum):
     IDLE = 0
     RECORDING = 1
-    PARTIAL = 2  # recording, but one key is up
-    BLOCKED = 3  # cancelled; wait until Option and Command are both released
+    BLOCKED = 2  # cancelled; wait until Option and Command are both released
 
 
 class ChordDetector:
-    """Turns modifier/key events into actions.
+    """Turns modifier/key events into START / STOP / CANCEL actions.
 
     - Option+Command held down, with no Shift or Control: START.
-    - One of them lifted: PARTIAL. Pressed again: RESUME. The caller decides
-      how long to wait for a RESUME before treating it as the end, so a
-      finger slipping during a long dictation doesn't cut it off.
-    - Both released: STOP.
+    - Either of them released: STOP.
     - Any other key pressed while held (e.g. Option+Command+Esc), or Shift or
       Control added: CANCEL, so ordinary shortcuts never paste stray text.
     """
@@ -54,7 +48,7 @@ class ChordDetector:
 
     @property
     def recording(self) -> bool:
-        return self._state in (_State.RECORDING, _State.PARTIAL)
+        return self._state is _State.RECORDING
 
     def on_flags(self, flags: int) -> Action | None:
         chord = bool(flags & FLAG_OPTION) and bool(flags & FLAG_COMMAND)
@@ -69,19 +63,13 @@ class ChordDetector:
                 self._state = _State.BLOCKED
             return None
 
-        if self._state in (_State.RECORDING, _State.PARTIAL):
+        if self._state is _State.RECORDING:
+            if not chord:
+                self._state = _State.BLOCKED if any_held else _State.IDLE
+                return Action.STOP
             if others:
                 self._state = _State.BLOCKED
                 return Action.CANCEL
-            if not any_held:
-                self._state = _State.IDLE
-                return Action.STOP
-            if not chord and self._state is _State.RECORDING:
-                self._state = _State.PARTIAL
-                return Action.PARTIAL
-            if chord and self._state is _State.PARTIAL:
-                self._state = _State.RECORDING
-                return Action.RESUME
             return None
 
         # BLOCKED: only re-arm once both keys are fully released, so releasing
@@ -91,7 +79,7 @@ class ChordDetector:
         return None
 
     def on_key_down(self) -> Action | None:
-        if self.recording:
+        if self._state is _State.RECORDING:
             self._state = _State.BLOCKED
             return Action.CANCEL
         return None

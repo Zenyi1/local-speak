@@ -1,4 +1,3 @@
-import queue
 import threading
 import time
 
@@ -22,49 +21,24 @@ class FakeRecorder:
         return np.ones(16000, dtype=np.float32) if was_open else np.zeros(0, np.float32)
 
 
-def make(grace=0.2, min_seconds=0.0):
+def make(min_seconds=0.0):
     rec = FakeRecorder()
     clips, logs = [], []
-    c = Controller(rec, clips.append, min_seconds=min_seconds, grace=grace, log=logs.append)
+    c = Controller(rec, clips.append, min_seconds=min_seconds, log=logs.append)
     return c, rec, clips, logs
 
 
 def feed(c, *actions):
-    q = queue.Queue()
-    for a in actions[1:]:
-        q.put(a)
-    c.handle(actions[0], q)
-    while not q.empty():
-        c.handle(q.get(), q)
+    for a in actions:
+        c.handle(a)
 
 
-def test_normal_release_finishes_without_waiting():
-    c, rec, clips, _ = make(grace=5.0)
+def test_release_finishes_recording():
+    c, rec, clips, _ = make()
     feed(c, Action.START)
     assert c.active and rec.open
-    t0 = time.monotonic()
-    feed(c, Action.PARTIAL, Action.STOP)  # both keys lifted within a moment
-    assert time.monotonic() - t0 < 0.5
-    assert len(clips) == 1 and not c.active
-
-
-def test_slip_and_return_keeps_one_recording():
-    c, rec, clips, logs = make()
-    feed(c, Action.START)
-    feed(c, Action.PARTIAL, Action.RESUME)
-    assert c.active and rec.open and clips == []
-    assert "slipped" in logs[-1]
     feed(c, Action.STOP)
-    assert len(clips) == 1 and rec.starts == 1
-
-
-def test_one_key_held_too_long_finishes():
-    c, rec, clips, _ = make(grace=0.05)
-    feed(c, Action.START)
-    feed(c, Action.PARTIAL)  # nothing else arrives within the grace period
-    assert len(clips) == 1 and not c.active
-    feed(c, Action.STOP)  # the late full release changes nothing
-    assert len(clips) == 1
+    assert len(clips) == 1 and not c.active and not rec.open
 
 
 def test_cancel_discards_audio():

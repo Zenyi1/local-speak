@@ -13,9 +13,8 @@ def test_hold_and_release_records():
     assert d.on_flags(OPT) is None
     assert d.on_flags(OPT | CMD) is Action.START
     assert d.recording
-    assert d.on_flags(OPT) is Action.PARTIAL  # one key up: maybe the end
-    assert d.recording
-    assert d.on_flags(0) is Action.STOP
+    assert d.on_flags(OPT) is Action.STOP
+    assert d.on_flags(0) is None
     assert not d.recording
 
 
@@ -28,16 +27,6 @@ def test_either_order_and_releasing_both_at_once():
     assert d.on_flags(OPT | CMD) is Action.START
 
 
-def test_a_key_slipping_and_coming_back_resumes():
-    d = ChordDetector()
-    d.on_flags(OPT | CMD)
-    assert d.on_flags(CMD) is Action.PARTIAL
-    assert d.on_flags(CMD | OPT) is Action.RESUME
-    assert d.recording
-    assert d.on_flags(OPT) is Action.PARTIAL
-    assert d.on_flags(0) is Action.STOP
-
-
 def test_shortcut_with_another_key_cancels():
     d = ChordDetector()
     assert d.on_flags(OPT | CMD) is Action.START
@@ -47,11 +36,13 @@ def test_shortcut_with_another_key_cancels():
     assert d.on_flags(OPT | CMD) is Action.START
 
 
-def test_key_pressed_while_one_key_is_up_cancels():
+def test_no_restart_until_both_keys_released():
     d = ChordDetector()
     d.on_flags(OPT | CMD)
-    d.on_flags(CMD)
-    assert d.on_key_down() is Action.CANCEL  # e.g. Cmd+Tab right after
+    assert d.on_flags(CMD) is Action.STOP
+    assert d.on_flags(CMD | OPT) is None  # Command never let go: don't re-trigger
+    assert d.on_flags(0) is None
+    assert d.on_flags(CMD | OPT) is Action.START
 
 
 def test_shift_or_control_never_start_and_cancel():
