@@ -61,6 +61,29 @@ def mlx_reset_peak_memory() -> None:
         pass
 
 
+def local_model_dir(repo: str, required: tuple[str, ...] = ()) -> str:
+    """Folder holding the model on this Mac, downloading it only the first time.
+
+    After the first download nothing contacts Hugging Face: no update check,
+    no network delay on reload, and it works offline. Released models don't
+    change; newer versions get a new name, which you pick deliberately.
+    """
+    local = Path(repo).expanduser()
+    if local.is_dir():
+        return str(local)
+    from huggingface_hub import snapshot_download
+
+    patterns = list(required) or None
+    try:
+        folder = snapshot_download(repo, allow_patterns=patterns, local_files_only=True)
+        if all((Path(folder) / name).exists() for name in required):
+            return folder
+    except Exception:  # not downloaded yet
+        pass
+    print(f"  downloading {repo} (first time only)…", flush=True)
+    return snapshot_download(repo, allow_patterns=patterns)
+
+
 class Engine:
     name: str
 
@@ -82,7 +105,8 @@ class ParakeetEngine(Engine):
         if self.model is None:
             from parakeet_mlx import from_pretrained
 
-            self.model = from_pretrained(self.repo)
+            folder = local_model_dir(self.repo, ("config.json", "model.safetensors"))
+            self.model = from_pretrained(folder)
 
     def unload(self) -> None:
         self.model = None
@@ -112,6 +136,7 @@ class WhisperEngine(Engine):
     def __init__(self, repo: str, language: str | None = None, prompt: str | None = None) -> None:
         self.name = f"whisper:{repo}"
         self.repo = repo
+        self.path: str | None = None  # local folder, resolved on first load
         self.language = language  # None = detect automatically (English or Spanish)
         self.prompt = prompt      # names/jargon to bias towards
 
@@ -129,7 +154,8 @@ class WhisperEngine(Engine):
         import mlx.core as mx
         from mlx_whisper.transcribe import ModelHolder
 
-        ModelHolder.get_model(self.repo, mx.float16)
+        self.path = self.path or local_model_dir(self.repo)
+        ModelHolder.get_model(self.path, mx.float16)
 
     def unload(self) -> None:
         try:
@@ -143,9 +169,10 @@ class WhisperEngine(Engine):
 
     def transcribe(self, audio: np.ndarray) -> str:
         mlx_whisper = self._import()
+        self.path = self.path or local_model_dir(self.repo)
         result = mlx_whisper.transcribe(
             audio.astype(np.float32),
-            path_or_hf_repo=self.repo,
+            path_or_hf_repo=self.path,
             language=self.language,
             initial_prompt=self.prompt,
             condition_on_previous_text=False,  # fewer runaway repetitions
