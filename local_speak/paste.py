@@ -7,7 +7,10 @@ needs the Accessibility permission.
 
 from __future__ import annotations
 
+import threading
 import time
+
+from .hotkey import OWN_EVENT_MARKER
 
 KEYCODE_V = 9  # kVK_ANSI_V; physical key position, so it's "V" on QWERTY layouts
 
@@ -26,6 +29,9 @@ def _send_cmd_v() -> None:
     for key_down in (True, False):
         event = Quartz.CGEventCreateKeyboardEvent(source, KEYCODE_V, key_down)
         Quartz.CGEventSetFlags(event, Quartz.kCGEventFlagMaskCommand)
+        Quartz.CGEventSetIntegerValueField(
+            event, Quartz.kCGEventSourceUserData, OWN_EVENT_MARKER
+        )
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
 
 
@@ -55,11 +61,21 @@ def _restore(pasteboard, saved: list[dict]) -> None:
         pasteboard.writeObjects_(items)
 
 
-def paste_text(text: str, restore_clipboard: bool = True, restore_delay: float = 0.5) -> None:
+def paste_text(
+    text: str,
+    restore_clipboard: bool = True,
+    restore_delay: float = 0.5,
+    not_recording: threading.Event | None = None,
+) -> None:
     from AppKit import NSPasteboard, NSPasteboardTypeString
 
-    # Wait (briefly) until you've let go of Option/Command, so the paste
-    # isn't read as Option+Command+V, which means something else in some apps.
+    # Never paste into the middle of a new dictation: if you're holding the
+    # keys again already, wait (asleep, no polling) until you let go.
+    if not_recording is not None:
+        not_recording.wait()
+
+    # Then wait briefly until both keys are up, so the paste isn't read as
+    # Option+Command+V, which means something else in some apps.
     deadline = time.monotonic() + 2.0
     while _modifiers_held() and time.monotonic() < deadline:
         time.sleep(0.02)

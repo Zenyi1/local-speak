@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 
@@ -43,6 +44,86 @@ def check_permissions(request: bool = True) -> bool:
     return ok
 
 
+class Controller:
+    """Turns hotkey actions into recordings.
+
+    If one of the two keys slips during a dictation, recording carries on
+    and waits up to `grace` seconds for it to come back. Releasing both keys
+    still ends the recording immediately, so a normal release adds no delay.
+    `not_recording` is cleared while you're recording, so pasting can wait
+    for you instead of landing in the middle of your next dictation.
+    """
+
+    def __init__(
+        self,
+        recorder,
+        on_audio: Callable[[np.ndarray], None],
+        on_start: Callable[[], None] = lambda: None,
+        min_seconds: float = 0.4,
+        grace: float = 0.5,
+        log: Callable[[str], None] = lambda msg: print(msg, flush=True),
+    ) -> None:
+        self.recorder = recorder
+        self.on_audio = on_audio
+        self.on_start = on_start
+        self.min_seconds = min_seconds
+        self.grace = grace
+        self.log = log
+        self.not_recording = threading.Event()
+        self.not_recording.set()
+        self._started = 0.0
+
+    @property
+    def active(self) -> bool:
+        return not self.not_recording.is_set()
+
+    def run(self, actions: "queue.Queue[Action]") -> None:
+        while True:
+            self.handle(actions.get(), actions)
+
+    def handle(self, action: Action, actions: "queue.Queue[Action]") -> None:
+        try:
+            if action is Action.START and not self.active:
+                self.not_recording.clear()
+                self.recorder.start()
+                self._started = time.monotonic()
+                self.on_start()
+            elif action is Action.PARTIAL and self.active:
+                self._wait_for_key_to_return(actions)
+            elif action is Action.STOP and self.active:
+                self._finish()
+            elif action is Action.CANCEL and self.active:
+                self.recorder.stop()
+                self.not_recording.set()
+                self.log("  (cancelled: another shortcut was pressed)")
+            # RESUME/STOP after a recording already ended: nothing to do.
+        except Exception:
+            self.recorder.stop()
+            self.not_recording.set()
+            raise
+
+    def _wait_for_key_to_return(self, actions: "queue.Queue[Action]") -> None:
+        # Blocks on the queue (no polling) until the next key event or timeout.
+        try:
+            nxt = actions.get(timeout=self.grace)
+        except queue.Empty:
+            self._finish()  # one key still held, the other gone: you're done
+            return
+        if nxt is Action.RESUME:
+            self.log("  (a key slipped; still listening)")
+            return
+        self.handle(nxt, actions)
+
+    def _finish(self) -> None:
+        audio = self.recorder.stop()
+        held = time.monotonic() - self._started
+        self.not_recording.set()
+        if held < self.min_seconds:
+            self.log("  (too short, ignored)")
+            return
+        self.on_audio(audio)
+
+
 def run(
     engine_spec: str = "parakeet",
     idle_unload_seconds: float = 300,
@@ -70,28 +151,21 @@ def run(
         if sounds:
             play_sound(name)
 
+    def on_start() -> None:
+        sound("Tink")
+        engine.preload()
+        print("● listening…", flush=True)
+
+    def on_audio(audio: np.ndarray) -> None:
+        sound("Pop")
+        jobs.put(audio)
+
+    controller = Controller(recorder, on_audio, on_start, min_seconds=min_seconds)
+
     def control_loop() -> None:
-        started = 0.0
         while True:
-            action = actions.get()
             try:
-                if action is Action.START:
-                    recorder.start()
-                    started = time.monotonic()
-                    sound("Tink")
-                    engine.preload()
-                    print("● listening…", flush=True)
-                elif action is Action.STOP:
-                    audio = recorder.stop()
-                    held = time.monotonic() - started
-                    if held < min_seconds:
-                        print("  (too short, ignored)", flush=True)
-                        continue
-                    sound("Pop")
-                    jobs.put(audio)
-                elif action is Action.CANCEL:
-                    recorder.stop()
-                    print("  (cancelled: another shortcut was pressed)", flush=True)
+                controller.run(actions)
             except Exception as e:  # keep running whatever happens
                 sound("Basso")
                 print(f"  ! recording error: {e}", flush=True)
@@ -116,7 +190,11 @@ def run(
                 seconds = len(audio) / SAMPLE_RATE
                 print(f"  [{seconds:.1f}s audio → {took:.2f}s] {text or '(no words)'}", flush=True)
                 if text:
-                    paste_text(text + " ", restore_clipboard=restore_clipboard)
+                    paste_text(
+                        text + " ",
+                        restore_clipboard=restore_clipboard,
+                        not_recording=controller.not_recording,
+                    )
                 if dataset is not None:
                     dataset.add(audio, text, engine.engine.name, SAMPLE_RATE)
             except Exception as e:
